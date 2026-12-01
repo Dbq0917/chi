@@ -49,6 +49,14 @@ func RedirectSlashes(next http.Handler) http.Handler {
 		}
 
 		if len(path) > 1 && path[len(path)-1] == '/' {
+			// Inside a Mount()-ed sub-router the routing path is relative to
+			// the mount point, so restore the externally visible mount prefix
+			// before issuing the redirect. At a root-level router the prefix
+			// is empty and the path is left untouched.
+			if rctx != nil {
+				path = rctx.RoutePrefix() + path
+			}
+
 			// Normalize backslashes to forward slashes to prevent "/\evil.com" style redirects
 			// that some clients may interpret as protocol-relative.
 			path = strings.ReplaceAll(path, `\`, `/`)

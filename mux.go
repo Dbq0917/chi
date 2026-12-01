@@ -323,8 +323,34 @@ func (mx *Mux) Mount(pattern string, handler http.Handler) {
 	mountHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		rctx := RouteContext(r.Context())
 
+		// The path the parent router matched against. It is usually the
+		// routing path left by the router above (or a routing middleware), and
+		// only falls back to the raw request URL at the root router. Keep this
+		// in sync with Mux#routeHTTP.
+		parentRoutePath := rctx.RoutePath
+		if parentRoutePath == "" {
+			if r.URL.RawPath != "" {
+				parentRoutePath = r.URL.RawPath
+			} else {
+				parentRoutePath = r.URL.Path
+			}
+			if parentRoutePath == "" {
+				parentRoutePath = "/"
+			}
+		}
+
 		// shift the url path past the previous subrouter
-		rctx.RoutePath = mx.nextRoutePath(rctx)
+		subRoutePath := mx.nextRoutePath(rctx)
+
+		// Record the externally visible prefix this sub-router is mounted on.
+		// It is the segment of the parent routing path that is stripped away
+		// to produce the sub-router's relative path. A root mount ("/") yields
+		// an empty segment, so it leaves the prefix stack untouched.
+		if mountPrefix := strings.TrimSuffix(parentRoutePath, subRoutePath); mountPrefix != "" && mountPrefix != "/" {
+			rctx.RoutePrefixes = append(rctx.RoutePrefixes, mountPrefix)
+		}
+
+		rctx.RoutePath = subRoutePath
 
 		// reset the wildcard URLParam which connects the subrouter
 		n := len(rctx.URLParams.Keys) - 1

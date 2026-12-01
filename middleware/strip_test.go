@@ -238,6 +238,107 @@ func TestStripSlashesWithNilContext(t *testing.T) {
 	}
 }
 
+// TestRedirectSlashesWithMount verifies that RedirectSlashes running inside a
+// Mount()-ed sub-router issues the redirect against the externally visible
+// path rather than the sub-router's relative routing path. Without the mount
+// prefix being restored, /admin/accounts/ would redirect to /accounts and 404.
+func TestRedirectSlashesWithMount(t *testing.T) {
+	r := chi.NewRouter()
+
+	r.Route("/admin", func(r chi.Router) {
+		r.Use(RedirectSlashes)
+
+		r.Get("/dashboard", func(w http.ResponseWriter, r *http.Request) {
+			w.Write([]byte("dashboard"))
+		})
+	})
+
+	ts := httptest.NewServer(r)
+	defer ts.Close()
+
+	if resp, body := testRequest(t, ts, "GET", "/admin/dashboard", nil); body != "dashboard" || resp.StatusCode != 200 {
+		t.Fatal(body, resp.StatusCode)
+	}
+
+	// The redirect client follows the Location header; it must land back on the
+	// prefixed route instead of hitting the root router's 404.
+	if resp, body := testRequest(t, ts, "GET", "/admin/dashboard/", nil); body != "dashboard" || resp.StatusCode != 200 {
+		t.Fatal(body, resp.StatusCode)
+	}
+
+	resp, _ := testRequestNoRedirect(t, ts, "GET", "/admin/dashboard/", nil)
+	if location := resp.Header.Get("Location"); location != "/admin/dashboard" {
+		t.Fatalf("invalid redirection, got %q, want %q", location, "/admin/dashboard")
+	}
+}
+
+// TestRedirectSlashesWithTwoLevelMount covers a sub-router nested two Mount()
+// levels deep. The full external prefix (/api/v1) is assembled from the stack
+// of mount prefixes recorded on the routing context.
+func TestRedirectSlashesWithTwoLevelMount(t *testing.T) {
+	r := chi.NewRouter()
+
+	r.Route("/api", func(r chi.Router) {
+		r.Route("/v1", func(r chi.Router) {
+			r.Use(RedirectSlashes)
+
+			r.Get("/users", func(w http.ResponseWriter, r *http.Request) {
+				w.Write([]byte("users"))
+			})
+		})
+	})
+
+	ts := httptest.NewServer(r)
+	defer ts.Close()
+
+	if resp, body := testRequest(t, ts, "GET", "/api/v1/users", nil); body != "users" || resp.StatusCode != 200 {
+		t.Fatal(body, resp.StatusCode)
+	}
+
+	// Following the redirect must resolve on the fully prefixed path.
+	if resp, body := testRequest(t, ts, "GET", "/api/v1/users/", nil); body != "users" || resp.StatusCode != 200 {
+		t.Fatal(body, resp.StatusCode)
+	}
+
+	resp, _ := testRequestNoRedirect(t, ts, "GET", "/api/v1/users/", nil)
+	if resp.StatusCode != 301 {
+		t.Fatalf("expected 301, got %d", resp.StatusCode)
+	}
+	if location := resp.Header.Get("Location"); location != "/api/v1/users" {
+		t.Fatalf("invalid redirection, got %q, want %q", location, "/api/v1/users")
+	}
+
+	// Query strings must survive the prefixed redirect as well.
+	resp, _ = testRequestNoRedirect(t, ts, "GET", "/api/v1/users/?page=2", nil)
+	if location := resp.Header.Get("Location"); location != "/api/v1/users?page=2" {
+		t.Fatalf("invalid redirection, got %q, want %q", location, "/api/v1/users?page=2")
+	}
+}
+
+// TestStripSlashesWithMount ensures StripSlashes inside a Mount()-ed sub-router
+// keeps serving the prefixed route when the trailing slash is removed.
+func TestStripSlashesWithMount(t *testing.T) {
+	r := chi.NewRouter()
+
+	r.Route("/admin", func(r chi.Router) {
+		r.Use(StripSlashes)
+
+		r.Get("/dashboard", func(w http.ResponseWriter, r *http.Request) {
+			w.Write([]byte("dashboard"))
+		})
+	})
+
+	ts := httptest.NewServer(r)
+	defer ts.Close()
+
+	if _, body := testRequest(t, ts, "GET", "/admin/dashboard", nil); body != "dashboard" {
+		t.Fatal(body)
+	}
+	if _, body := testRequest(t, ts, "GET", "/admin/dashboard/", nil); body != "dashboard" {
+		t.Fatal(body)
+	}
+}
+
 func TestStripPrefix(t *testing.T) {
 	r := chi.NewRouter()
 

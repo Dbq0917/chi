@@ -95,6 +95,61 @@ func TestRoutePattern(t *testing.T) {
 	}
 }
 
+// TestRoutePrefixStack verifies that the mount-prefix stack preserves the
+// order in which sub-routers were entered, and that RoutePrefix joins the
+// entries into the externally visible prefix. It mirrors a two-level Mount():
+// a request to /api/v1/users enters the /api router first and the /v1 router
+// second, so the stack must read ["/api", "/v1"] rather than the reverse.
+func TestRoutePrefixStack(t *testing.T) {
+	// Empty context: root-level router has no prefix.
+	x := &Context{}
+	if p := x.RoutePrefix(); p != "" {
+		t.Fatalf("empty context prefix: got %q, want %q", p, "")
+	}
+
+	// Nil context must be safe to query and report no prefix.
+	var nilContext *Context
+	if p := nilContext.RoutePrefix(); p != "" {
+		t.Fatalf("nil context prefix: got %q, want %q", p, "")
+	}
+
+	// Single mount level.
+	x.RoutePrefixes = []string{"/admin"}
+	if p := x.RoutePrefix(); p != "/admin" {
+		t.Fatalf("single-level prefix: got %q, want %q", p, "/admin")
+	}
+
+	// Two-level mount: stack order follows the descent through the routers.
+	x.RoutePrefixes = []string{"/api", "/v1"}
+	if p := x.RoutePrefix(); p != "/api/v1" {
+		t.Fatalf("two-level prefix: got %q, want %q", p, "/api/v1")
+	}
+
+	// Reset must release the stack so pooled contexts start clean.
+	x.Reset()
+	if len(x.RoutePrefixes) != 0 {
+		t.Fatalf("Reset did not clear RoutePrefixes: %v", x.RoutePrefixes)
+	}
+	if p := x.RoutePrefix(); p != "" {
+		t.Fatalf("prefix after Reset: got %q, want %q", p, "")
+	}
+
+	// Clone must deep-copy the stack so mutations never leak into the clone.
+	x.RoutePrefixes = []string{"/api", "/v1"}
+	clone := x.Clone()
+	x.RoutePrefixes[0] = "/mutated"
+	x.RoutePrefixes = append(x.RoutePrefixes, "/leak")
+	want := []string{"/api", "/v1"}
+	if len(clone.RoutePrefixes) != len(want) {
+		t.Fatalf("clone stack length: got %d, want %d", len(clone.RoutePrefixes), len(want))
+	}
+	for i, v := range want {
+		if clone.RoutePrefixes[i] != v {
+			t.Fatalf("clone stack entry %d: got %q, want %q", i, clone.RoutePrefixes[i], v)
+		}
+	}
+}
+
 // TestReplaceWildcardsConsecutive ensures multiple consecutive wildcards are
 // collapsed into a single slash.
 func TestReplaceWildcardsConsecutive(t *testing.T) {

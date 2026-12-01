@@ -74,6 +74,14 @@ type Context struct {
 	// patterns across a stack of sub-routers.
 	RoutePatterns []string
 
+	// RoutePrefixes is the stack of mount prefixes stripped from the request
+	// path while descending through a stack of sub-routers via Mount(). Each
+	// entry is the externally visible prefix that a sub-router was mounted on,
+	// relative to the router above it. Joining the stack reconstructs the full
+	// external path prefix, e.g. for building redirects from a sub-router whose
+	// RoutePath only holds the path relative to its own mount point.
+	RoutePrefixes []string
+
 	methodsAllowed   []methodTyp // allowed methods in case of a 405
 	methodNotAllowed bool
 }
@@ -84,6 +92,7 @@ func (x *Context) Reset() {
 	x.RoutePath = ""
 	x.RouteMethod = ""
 	x.RoutePatterns = x.RoutePatterns[:0]
+	x.RoutePrefixes = x.RoutePrefixes[:0]
 	x.URLParams.Keys = x.URLParams.Keys[:0]
 	x.URLParams.Values = x.URLParams.Values[:0]
 
@@ -114,6 +123,7 @@ func (x *Context) Clone() *Context {
 	clone.routeParams.Values = slices.Clone(x.routeParams.Values)
 
 	clone.RoutePatterns = slices.Clone(x.RoutePatterns)
+	clone.RoutePrefixes = slices.Clone(x.RoutePrefixes)
 	clone.methodsAllowed = slices.Clone(x.methodsAllowed)
 
 	return &clone
@@ -155,6 +165,17 @@ func (x *Context) RoutePattern() string {
 		routePattern = strings.TrimSuffix(routePattern, "/")
 	}
 	return routePattern
+}
+
+// RoutePrefix joins the stack of mount prefixes recorded while the request
+// descended through Mount()-ed sub-routers. It returns the externally visible
+// path prefix of the current sub-router, relative to the root router. A router
+// mounted at the root (or no router at all) yields an empty prefix.
+func (x *Context) RoutePrefix() string {
+	if x == nil || len(x.RoutePrefixes) == 0 {
+		return ""
+	}
+	return strings.Join(x.RoutePrefixes, "")
 }
 
 // replaceWildcards takes a route pattern and replaces all occurrences of
