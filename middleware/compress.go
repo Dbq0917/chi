@@ -320,6 +320,11 @@ func (cw *compressResponseWriter) WriteHeader(code int) {
 		return
 	}
 
+	if shouldSkipCompression(code, cw.Header()) {
+		cw.compressible = false
+		return
+	}
+
 	if !cw.isCompressible() {
 		cw.compressible = false
 		return
@@ -332,7 +337,40 @@ func (cw *compressResponseWriter) WriteHeader(code int) {
 
 		// The content-length after compression is unknown
 		cw.Header().Del("Content-Length")
+		markEncodingSpecificETag(cw.Header(), cw.encoding)
 	}
+}
+
+func shouldSkipCompression(code int, header http.Header) bool {
+	switch code {
+	case http.StatusPartialContent, http.StatusNoContent, http.StatusNotModified:
+		return true
+	}
+	if code >= 100 && code <= 199 {
+		return true
+	}
+	if header.Get("Content-Range") != "" {
+		return true
+	}
+	return header.Get("Content-Length") == "0"
+}
+
+func markEncodingSpecificETag(header http.Header, encoding string) {
+	etag := header.Get("ETag")
+	if etag == "" || etag == "*" {
+		return
+	}
+
+	suffix := "-" + encoding
+	if strings.HasSuffix(etag, suffix+`"`) {
+		return
+	}
+
+	closingQuote := strings.LastIndex(etag, `"`)
+	if closingQuote < 0 {
+		return
+	}
+	header.Set("ETag", etag[:closingQuote]+suffix+etag[closingQuote:])
 }
 
 func (cw *compressResponseWriter) Write(p []byte) (int, error) {

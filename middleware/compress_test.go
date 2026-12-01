@@ -1,12 +1,14 @@
 package middleware
 
 import (
+	"bytes"
 	"compress/flate"
 	"compress/gzip"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -128,6 +130,285 @@ func TestCompressorDefaultTextTypes(t *testing.T) {
 			}
 			if got := resp.Header.Get("Content-Encoding"); got != "gzip" {
 				t.Errorf("expected encoding %q but got %q", "gzip", got)
+			}
+		})
+	}
+}
+
+func TestCompressorSkipsPartialContentRange(t *testing.T) {
+	body := bytes.Repeat([]byte("report-chunk-001"), 64*1024)
+	rangeHeader := "bytes=0-1048575/10485760"
+	contentRange := "bytes 0-1048575/10485760"
+
+	r := chi.NewRouter()
+	r.Use(Compress(5, "text/csv"))
+	r.Get("/reports/{id}", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/csv")
+		w.Header().Set("Content-Range", contentRange)
+		w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+		w.Header().Set("ETag", `"report-1"`)
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write(body)
+	})
+
+	ts := httptest.NewServer(r)
+	defer ts.Close()
+
+	req, err := http.NewRequest(http.MethodGet, ts.URL+"/reports/1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Accept-Encoding", "gzip")
+	req.Header.Set("Range", rangeHeader)
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	gotBody, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if resp.StatusCode != http.StatusPartialContent {
+		t.Fatalf("status = %d, want %d", resp.StatusCode, http.StatusPartialContent)
+	}
+	if got := resp.Header.Get("Content-Encoding"); got != "" {
+		t.Errorf("Content-Encoding = %q, want empty", got)
+	}
+	if got := resp.Header.Get("Content-Range"); got != contentRange {
+		t.Errorf("Content-Range = %q, want %q", got, contentRange)
+	}
+	if got := resp.Header.Get("Content-Length"); got != strconv.Itoa(len(body)) {
+		t.Errorf("Content-Length = %q, want %q", got, strconv.Itoa(len(body)))
+	}
+	if got := resp.Header.Get("Vary"); got != "" {
+		t.Errorf("Vary = %q, want empty for skipped 206", got)
+	}
+	if got := resp.Header.Get("ETag"); got != `"report-1"` {
+		t.Errorf("ETag = %q, want unchanged %q", got, `"report-1"`)
+	}
+	if !bytes.Equal(gotBody, body) {
+		t.Errorf("body length = %d, want %d", len(gotBody), len(body))
+	}
+}
+
+func TestCompressorSkipsEmptyAndValidatorResponses(t *testing.T) {
+	body := []byte("range-report-body")
+
+	tests := []struct {
+		name        string
+		status      int
+		headers     map[string]string
+		body        []byte
+		wantStatus  int
+		wantBody    []byte
+		wantHeaders map[string]string
+	}{
+		{
+			name:       "partial content with content range",
+			status:     http.StatusPartialContent,
+			wantStatus: http.StatusPartialContent,
+			headers: map[string]string{
+				"Content-Type":   "text/csv",
+				"Content-Range":  "bytes 0-16/100",
+				"Content-Length": strconv.Itoa(len(body)),
+				"ETag":           `"report-1"`,
+			},
+			body:     body,
+			wantBody: body,
+			wantHeaders: map[string]string{
+				"Content-Range":  "bytes 0-16/100",
+				"Content-Length": strconv.Itoa(len(body)),
+				"ETag":           `"report-1"`,
+			},
+		},
+		{
+			name:       "not modified",
+			status:     http.StatusNotModified,
+			wantStatus: http.StatusNotModified,
+			headers: map[string]string{
+				"ETag": `"report-1"`,
+			},
+			wantHeaders: map[string]string{
+				"ETag": `"report-1"`,
+			},
+		},
+		{
+			name:       "no content",
+			status:     http.StatusNoContent,
+			wantStatus: http.StatusNoContent,
+			headers: map[string]string{
+				"ETag": `"report-1"`,
+			},
+			wantHeaders: map[string]string{
+				"ETag": `"report-1"`,
+			},
+		},
+		{
+			name:       "zero content length",
+			status:     http.StatusOK,
+			wantStatus: http.StatusOK,
+			headers: map[string]string{
+				"Content-Type":   "text/csv",
+				"Content-Length": "0",
+				"ETag":           `"report-1"`,
+			},
+			wantHeaders: map[string]string{
+				"Content-Length": "0",
+				"ETag":           `"report-1"`,
+			},
+		},
+		{
+			name:       "content range header",
+			status:     http.StatusOK,
+			wantStatus: http.StatusOK,
+			headers: map[string]string{
+				"Content-Type":   "text/csv",
+				"Content-Range":  "bytes 0-16/100",
+				"Content-Length": strconv.Itoa(len(body)),
+				"ETag":           `"report-1"`,
+			},
+			body:     body,
+			wantBody: body,
+			wantHeaders: map[string]string{
+				"Content-Range":  "bytes 0-16/100",
+				"Content-Length": strconv.Itoa(len(body)),
+				"ETag":           `"report-1"`,
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			compressor := NewCompressor(5, "text/csv")
+			handler := compressor.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				for key, value := range tt.headers {
+					w.Header().Set(key, value)
+				}
+				w.WriteHeader(tt.status)
+				if len(tt.body) > 0 {
+					_, _ = w.Write(tt.body)
+				}
+			}))
+
+			req := httptest.NewRequest(http.MethodGet, "/reports/1", nil)
+			req.Header.Set("Accept-Encoding", "gzip")
+			recorder := httptest.NewRecorder()
+			handler.ServeHTTP(recorder, req)
+
+			resp := recorder.Result()
+			if resp.StatusCode != tt.wantStatus {
+				t.Fatalf("status = %d, want %d", resp.StatusCode, tt.wantStatus)
+			}
+			if got := resp.Header.Get("Content-Encoding"); got != "" {
+				t.Errorf("Content-Encoding = %q, want empty", got)
+			}
+			if got := resp.Header.Get("Vary"); got != "" {
+				t.Errorf("Vary = %q, want empty", got)
+			}
+			for key, want := range tt.wantHeaders {
+				if got := resp.Header.Get(key); got != want {
+					t.Errorf("%s = %q, want %q", key, got, want)
+				}
+			}
+			if !bytes.Equal(recorder.Body.Bytes(), tt.wantBody) {
+				t.Errorf("body = %q, want %q", recorder.Body.Bytes(), tt.wantBody)
+			}
+		})
+	}
+}
+
+func TestCompressorEncodingSpecificETag(t *testing.T) {
+	const originalBody = "report content for encoding-specific validators"
+
+	tests := []struct {
+		name           string
+		acceptEncoding string
+		wantEncoding   string
+		originalETag   string
+		wantETag       string
+	}{
+		{
+			name:           "gzip strong etag",
+			acceptEncoding: "gzip",
+			wantEncoding:   "gzip",
+			originalETag:   `"report-1"`,
+			wantETag:       `"report-1-gzip"`,
+		},
+		{
+			name:           "deflate strong etag",
+			acceptEncoding: "deflate",
+			wantEncoding:   "deflate",
+			originalETag:   `"report-1"`,
+			wantETag:       `"report-1-deflate"`,
+		},
+		{
+			name:           "gzip weak etag",
+			acceptEncoding: "gzip",
+			wantEncoding:   "gzip",
+			originalETag:   `W/"report-1"`,
+			wantETag:       `W/"report-1-gzip"`,
+		},
+		{
+			name:           "gzip etag already encoding specific",
+			acceptEncoding: "gzip",
+			wantEncoding:   "gzip",
+			originalETag:   `"report-1-gzip"`,
+			wantETag:       `"report-1-gzip"`,
+		},
+		{
+			name:           "identity keeps plain validator",
+			acceptEncoding: "identity",
+			wantEncoding:   "",
+			originalETag:   `"report-1"`,
+			wantETag:       `"report-1"`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			compressor := NewCompressor(5, "text/csv")
+			handler := compressor.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/csv")
+				w.Header().Set("ETag", tt.originalETag)
+				w.Header().Set("Content-Length", strconv.Itoa(len(originalBody)))
+				_, _ = w.Write([]byte(originalBody))
+			}))
+
+			req := httptest.NewRequest(http.MethodGet, "/reports/1", nil)
+			req.Header.Set("Accept-Encoding", tt.acceptEncoding)
+			recorder := httptest.NewRecorder()
+			handler.ServeHTTP(recorder, req)
+
+			resp := recorder.Result()
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("status = %d, want %d", resp.StatusCode, http.StatusOK)
+			}
+			if got := resp.Header.Get("Content-Encoding"); got != tt.wantEncoding {
+				t.Errorf("Content-Encoding = %q, want %q", got, tt.wantEncoding)
+			}
+			if got := resp.Header.Get("ETag"); got != tt.wantETag {
+				t.Errorf("ETag = %q, want %q", got, tt.wantETag)
+			}
+			if tt.wantEncoding != "" {
+				if got := resp.Header.Get("Vary"); got != "Accept-Encoding" {
+					t.Errorf("Vary = %q, want %q", got, "Accept-Encoding")
+				}
+				if got := resp.Header.Get("Content-Length"); got != "" {
+					t.Errorf("Content-Length = %q, want removed for compressed response", got)
+				}
+				body := decodeResponseBody(t, resp)
+				if body != originalBody {
+					t.Errorf("decoded body = %q, want %q", body, originalBody)
+				}
+			} else if got := resp.Header.Get("Vary"); got != "" {
+				t.Errorf("Vary = %q, want empty for identity", got)
+			} else if got := resp.Header.Get("Content-Length"); got != strconv.Itoa(len(originalBody)) {
+				t.Errorf("Content-Length = %q, want %q", got, strconv.Itoa(len(originalBody)))
+			} else if recorder.Body.String() != originalBody {
+				t.Errorf("body = %q, want %q", recorder.Body.String(), originalBody)
 			}
 		})
 	}
